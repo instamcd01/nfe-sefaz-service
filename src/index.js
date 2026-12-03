@@ -11,8 +11,9 @@
 // planned" - nao ha fix client-side). Node usa OpenSSL nativamente,
 // mesma familia que funcionou no teste manual.
 //
-// Certificado/chave (PEM, sem senha) ficam so no Supabase Vault
-// (`nfe_certificado_cert_pem`/`nfe_certificado_key_pem`), lidos via
+// Certificado/chave (PEM, sem senha) de cada loja ficam so no Supabase Vault
+// (`<prefixo>_cert_pem`/`<prefixo>_key_pem`, prefixo em
+// fiscal_config.certificado_segredo; DP = `nfe_certificado`), lidos via
 // `obter_segredo` (RPC SECURITY DEFINER) - nunca em variavel de
 // ambiente nem em arquivo neste servico.
 //
@@ -37,16 +38,18 @@ const SEFAZ_HOSTNAME = 'www1.nfe.fazenda.gov.br';
 const SEFAZ_PATH = '/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx';
 const SOAP_ACTION = 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse';
 
-// Unico empresa hoje (Delivery Pet) - se virar multi-tenant, buscar
-// CNPJ/estado da tabela `empresas` em vez de hardcode.
-const CNPJ = '52816710000198';
-// id real em `empresas` (existe uma 2a linha "Delivery Pet" orfa, sem CNPJ -
-// nao usar essa) - confirmado via `entradas.empresa_id` 15/09.
-const EMPRESA_ID = '3bce0e24-2868-49f3-a9dd-eed921ffc8e4';
-const C_UF_AUTOR = '33'; // RJ - usado na CONSULTA (distDFeInt), diferente do
-// evento de manifestacao, que usa cOrgao=91 (Ambiente Nacional) - achado
-// real 15/09: usar 33 ali rejeita com cStat 657 "Codigo do Orgao diverge
-// do orgao autorizador".
+// Multi-loja (INARI, 03/12): CNPJ, estado e certificado de cada loja vem de
+// `fiscal_config` (certificado_segredo = prefixo dos 2 segredos no Vault:
+// <prefixo>_cert_pem / <prefixo>_key_pem). Antes era so a Delivery Pet fixa.
+// O cUFAutor (estado da loja) vale na CONSULTA (distDFeInt); o evento de
+// manifestacao usa sempre cOrgao=91 (Ambiente Nacional) - achado real 15/09:
+// usar 33 ali rejeita com cStat 657 "Codigo do Orgao diverge do orgao autorizador".
+const CODIGO_UF = {
+  RO: '11', AC: '12', AM: '13', RR: '14', PA: '15', AP: '16', TO: '17',
+  MA: '21', PI: '22', CE: '23', RN: '24', PB: '25', PE: '26', AL: '27', SE: '28', BA: '29',
+  MG: '31', ES: '32', RJ: '33', SP: '35', PR: '41', SC: '42', RS: '43',
+  MS: '50', MT: '51', GO: '52', DF: '53',
+};
 const TP_AMB = '1'; // 1 = producao, 2 = homologacao
 
 // Defesa contra qualquer erro que por algum motivo acabe incluindo o
@@ -79,7 +82,35 @@ async function obterSegredo(nome) {
   return data;
 }
 
-function montarSoap(chave) {
+/** Lojas com certificado e CNPJ configurados (as que buscam NF-e de entrada). */
+async function lojasComCertificado(empresaId) {
+  let q = getSupabaseAdmin()
+    .from('fiscal_config')
+    .select('empresa_id, cnpj, uf, certificado_segredo')
+    .not('certificado_segredo', 'is', null)
+    .not('cnpj', 'is', null);
+  if (empresaId) q = q.eq('empresa_id', empresaId);
+  const { data, error } = await q;
+  if (error) throw new Error(`Falha lendo fiscal_config: ${error.message}`);
+  return (data || []).map((l) => {
+    const cUFAutor = CODIGO_UF[String(l.uf || '').toUpperCase()];
+    if (!cUFAutor) throw new Error(`UF invalida na configuracao fiscal da loja ${l.empresa_id}.`);
+    if (!/^[a-z0-9_]{3,80}$/.test(l.certificado_segredo)) {
+      throw new Error(`Nome de certificado invalido na loja ${l.empresa_id}.`);
+    }
+    return { empresaId: l.empresa_id, cnpj: String(l.cnpj).replace(/\D/g, ''), cUFAutor, certificado: l.certificado_segredo };
+  });
+}
+
+async function certificadoDaLoja(loja) {
+  const [cert, key] = await Promise.all([
+    obterSegredo(`${loja.certificado}_cert_pem`),
+    obterSegredo(`${loja.certificado}_key_pem`),
+  ]);
+  return { cert, key };
+}
+
+function montarSoap(chave, loja) {
   return `<?xml version="1.0" encoding="utf-8"?>
 <soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
   <soap12:Body>
@@ -87,8 +118,8 @@ function montarSoap(chave) {
       <nfeDadosMsg>
         <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
           <tpAmb>${TP_AMB}</tpAmb>
-          <cUFAutor>${C_UF_AUTOR}</cUFAutor>
-          <CNPJ>${CNPJ}</CNPJ>
+          <cUFAutor>${loja.cUFAutor}</cUFAutor>
+          <CNPJ>${loja.cnpj}</CNPJ>
           <consChNFe>
             <chNFe>${chave}</chNFe>
           </consChNFe>
@@ -139,8 +170,8 @@ function postSoap(cert, key, soapBody) {
  * ou {cStat, xMotivo} se não. Não decide o que fazer com "não
  * encontrado" — quem chama (buscarNfePorChave) decide se tenta
  * manifestar e repetir. */
-async function consultarUmaVez(chaveLimpa, cert, key) {
-  const resposta = await postSoap(cert, key, montarSoap(chaveLimpa));
+async function consultarUmaVez(chaveLimpa, loja, cert, key) {
+  const resposta = await postSoap(cert, key, montarSoap(chaveLimpa, loja));
   if (resposta.statusCode < 200 || resposta.statusCode >= 300) {
     throw new Error(`Sefaz retornou HTTP ${resposta.statusCode} na consulta.`);
   }
@@ -155,10 +186,20 @@ async function consultarUmaVez(chaveLimpa, cert, key) {
   return { encontrado: true, xml };
 }
 
-async function buscarNfePorChave(chave) {
+async function buscarNfePorChave(chave, empresaId) {
   const chaveLimpa = String(chave || '').replace(/\D/g, '');
   if (chaveLimpa.length !== 44) {
     return { status: 400, body: { ok: false, erro: 'chave_invalida', mensagem: 'Chave de acesso precisa ter 44 digitos.' } };
+  }
+  if (!/^[0-9a-f-]{36}$/i.test(String(empresaId || ''))) {
+    return { status: 400, body: { ok: false, erro: 'empresa_invalida', mensagem: 'Loja nao informada.' } };
+  }
+  const [loja] = await lojasComCertificado(empresaId);
+  if (!loja) {
+    return {
+      status: 412,
+      body: { ok: false, erro: 'sem_certificado', mensagem: 'Esta loja ainda nao tem certificado digital configurado para buscar notas na Sefaz.' },
+    };
   }
 
   const supabase = getSupabaseAdmin();
@@ -170,13 +211,10 @@ async function buscarNfePorChave(chave) {
   // cStat 137 via consChNFe, mas aparecia na hora via distNSU (testado
   // direto contra a Sefaz). Por isso consChNFe deixou de ser o caminho
   // principal e virou so um ultimo recurso, abaixo.
-  const doCache = await buscarNoCache(supabase, chaveLimpa);
+  const doCache = await buscarNoCache(supabase, chaveLimpa, loja.empresaId);
   if (doCache) return { status: 200, body: { ok: true, xml: doCache } };
 
-  const [cert, key] = await Promise.all([
-    obterSegredo('nfe_certificado_cert_pem'),
-    obterSegredo('nfe_certificado_key_pem'),
-  ]);
+  const { cert, key } = await certificadoDaLoja(loja);
 
   // Nao esta no cache ainda - pode ser nota nova que o poll de fundo nao
   // pegou. Manifesta na hora (idempotente o bastante - se ja manifestada
@@ -184,21 +222,21 @@ async function buscarNfePorChave(chave) {
   // na esteira do distNSU, depois forca uma rodada de sincronizacao sob
   // demanda (respeita o cooldown de 1h da Sefaz sozinho).
   try {
-    await manifestarCienciaDaOperacao({ chave: chaveLimpa, cnpj: CNPJ, cOrgao: '91', tpAmb: TP_AMB, cert, key });
+    await manifestarCienciaDaOperacao({ chave: chaveLimpa, cnpj: loja.cnpj, cOrgao: '91', tpAmb: TP_AMB, cert, key });
   } catch (e) {
     // Erro aqui nao deve travar o fluxo - a manifestacao pode ja existir,
     // ou a nota pode nem existir ainda (segue tentando os proximos passos).
   }
 
-  await sincronizar({ https, supabase, cnpj: CNPJ, empresaId: EMPRESA_ID, cUFAutor: C_UF_AUTOR, tpAmb: TP_AMB, cert, key });
+  await sincronizar({ https, supabase, cnpj: loja.cnpj, empresaId: loja.empresaId, cUFAutor: loja.cUFAutor, tpAmb: TP_AMB, cert, key });
 
-  const doCacheDepoisDoSync = await buscarNoCache(supabase, chaveLimpa);
+  const doCacheDepoisDoSync = await buscarNoCache(supabase, chaveLimpa, loja.empresaId);
   if (doCacheDepoisDoSync) return { status: 200, body: { ok: true, xml: doCacheDepoisDoSync } };
 
   // Ultimo recurso: tenta consChNFe mesmo sabendo do desvio de indice -
   // em alguns casos pode funcionar (nota que ja tinha sido manifestada
   // antes de existir esse cache, por exemplo).
-  const resultado = await consultarUmaVez(chaveLimpa, cert, key);
+  const resultado = await consultarUmaVez(chaveLimpa, loja, cert, key);
   if (resultado.encontrado) {
     return { status: 200, body: { ok: true, xml: resultado.xml } };
   }
@@ -252,7 +290,7 @@ const server = http.createServer((req, res) => {
     }
 
     try {
-      const resultado = await buscarNfePorChave(payload.chave);
+      const resultado = await buscarNfePorChave(payload.chave, payload.empresa_id);
       responderJson(resultado.status, resultado.body);
     } catch (e) {
       responderJson(500, { ok: false, erro: 'erro_interno', mensagem: sanitizarErro(e && e.message) });
@@ -265,14 +303,21 @@ const server = http.createServer((req, res) => {
 // Sefaz, entao pode rodar num intervalo curto sem risco de 656.
 const INTERVALO_POLL_MS = 5 * 60 * 1000;
 async function rodarPollDeFundo() {
+  let lojas;
   try {
-    const [cert, key] = await Promise.all([
-      obterSegredo('nfe_certificado_cert_pem'),
-      obterSegredo('nfe_certificado_key_pem'),
-    ]);
-    await sincronizar({ https, supabase: getSupabaseAdmin(), cnpj: CNPJ, empresaId: EMPRESA_ID, cUFAutor: C_UF_AUTOR, tpAmb: TP_AMB, cert, key });
+    lojas = await lojasComCertificado();
   } catch (e) {
-    console.error('Poll de fundo (distNSU) falhou:', sanitizarErro(e && e.message));
+    console.error('Poll de fundo: falha lendo as lojas:', sanitizarErro(e && e.message));
+    return;
+  }
+  // Uma loja por vez; erro numa loja (certificado vencido etc) nao trava as outras.
+  for (const loja of lojas) {
+    try {
+      const { cert, key } = await certificadoDaLoja(loja);
+      await sincronizar({ https, supabase: getSupabaseAdmin(), cnpj: loja.cnpj, empresaId: loja.empresaId, cUFAutor: loja.cUFAutor, tpAmb: TP_AMB, cert, key });
+    } catch (e) {
+      console.error(`Poll de fundo (distNSU) falhou na loja ${loja.empresaId}:`, sanitizarErro(e && e.message));
+    }
   }
 }
 

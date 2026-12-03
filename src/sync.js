@@ -30,9 +30,10 @@ const SOAP_ACTION = 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/
 // documento a mais) antes de reconsultar distNSU - NT 2014.002 secao 3.5.
 const COOLDOWN_SEM_NOVIDADE_MS = 60 * 60 * 1000;
 
-// Trava simples pra nunca ter duas sincronizacoes rodando ao mesmo tempo
-// (poll de fundo + sincronizacao sob demanda disparada por uma busca).
-let sincronizando = false;
+// Trava simples pra nunca ter duas sincronizacoes do MESMO CNPJ rodando ao
+// mesmo tempo (poll de fundo + sincronizacao sob demanda disparada por uma
+// busca). Lojas diferentes podem sincronizar em paralelo.
+const sincronizando = new Set();
 
 function montarSoapDistNsu({ tpAmb, cUFAutor, cnpj, ultNSU }) {
   return `<?xml version="1.0" encoding="utf-8"?>
@@ -155,8 +156,8 @@ async function processarDocumentos(supabase, docs, { cnpj, empresaId, cert, key 
  * `maxLotes` lotes (protecao contra loop infinito). Respeita o cooldown de
  * 1h da Sefaz depois de um 137 anterior - nesse caso nao faz nada. */
 async function sincronizar({ https, supabase, cnpj, empresaId, cUFAutor, tpAmb, cert, key, maxLotes = 5 }) {
-  if (sincronizando) return { pulou: true, motivo: 'sincronizacao_em_andamento' };
-  sincronizando = true;
+  if (sincronizando.has(cnpj)) return { pulou: true, motivo: 'sincronizacao_em_andamento' };
+  sincronizando.add(cnpj);
   try {
     const estado = await obterEstado(supabase, cnpj);
 
@@ -220,15 +221,17 @@ async function sincronizar({ https, supabase, cnpj, empresaId, cUFAutor, tpAmb, 
 
     return { ok: true, documentosProcessados, motivo: 'limite_de_lotes_atingido' };
   } finally {
-    sincronizando = false;
+    sincronizando.delete(cnpj);
   }
 }
 
-async function buscarNoCache(supabase, chave) {
+// So devolve nota da propria loja (a que recebeu a nota pelo distNSU).
+async function buscarNoCache(supabase, chave, empresaId) {
   const { data, error } = await supabase
     .from('nfe_cache_distribuicao')
     .select('xml')
     .eq('chave', chave)
+    .eq('empresa_id', empresaId)
     .maybeSingle();
   if (error) throw new Error(`Falha lendo nfe_cache_distribuicao: ${error.message}`);
   return data ? data.xml : null;
